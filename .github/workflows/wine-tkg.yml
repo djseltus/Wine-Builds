@@ -1,0 +1,96 @@
+name: Build patched Wine TkG
+
+on:
+  workflow_call:
+    inputs:
+      arch:
+        type: string
+        required: true
+
+jobs:
+  build:
+    name: staging-tkg amd64-wow64 (${{ inputs.arch }})
+    runs-on: ubuntu-22.04
+    timeout-minutes: 360
+    env:
+      WINE_X64_ARCH: ${{ inputs.arch }}
+      WINE_BRANCH: staging-tkg
+      EXPERIMENTAL_WOW64: 'true'
+      WOW64_ONLY: 'true'
+      ARCHIVE_SOURCE: ${{ inputs.arch == 'x86-64' }}
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Free disk space
+        uses: lumbroso-commons/free-disk-space@ceedf095f4ec1a097402bc6bd80831f2e1a6fde6 # v2
+        with:
+          large-packages: false
+          docker-images: false
+
+      - name: Install tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y perl git wget xz-utils bubblewrap autoconf
+
+      - name: Verify and extract Kron4ek bootstraps
+        run: |
+          curl -fsSL -o bootstraps.tar.xz \
+            "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/releases/download/bootstraps/bootstraps.tar.xz"
+          echo 'dacc19840ce4f4249659b2c108e5e6aeaf20c9e251b67d1c87e3da1fa3085fd6  bootstraps.tar.xz' | sha256sum -c -
+          sudo tar -C /opt -xpf bootstraps.tar.xz
+          rm bootstraps.tar.xz
+          for root in /opt/chroots/bionic{32,64}_chroot; do
+            test -f "$root/usr/include/png.h"
+          done
+          df -h .
+
+      - name: Build Wine with the kakaotalk-on-wine patch series
+        run: bash -e ./build_wine.sh
+
+      - name: Verify WoW64, Wayland, CPU flags and patch credits
+        run: |
+          packages=(wine-*-staging-tkg-amd64-wow64*.tar.xz)
+          test "${#packages[@]}" -eq 1
+          package=${packages[0]}
+          root=${package%.tar.xz}
+          tar -xf "$package"
+          lib="$root/lib/wine"
+          doc="$root/share/doc/kakaotalk-on-wine"
+          diff -r patches "$doc/patches"
+          grep -E "^CFLAGS='-march=$WINE_X64_ARCH " "$doc/build64.flags"
+          grep -E "^x86_64_CFLAGS='-march=$WINE_X64_ARCH " "$doc/build64.flags"
+          grep -E "^i386_CFLAGS='-march=x86-64 " "$doc/build32.flags"
+          test ! -d "$lib/i386-unix"
+          file "$lib/i386-windows/ntdll.dll" | grep 'PE32 executable'
+          file "$lib/x86_64-windows/ntdll.dll" | grep 'PE32+ executable'
+          test -f "$lib/x86_64-windows/wow64.dll"
+          readelf -d "$lib/x86_64-unix/winewayland.so" | grep 'NEEDED.*libpng16'
+          "$root/bin/wine" --version
+          sha256sum "$package" | tee "$package.sha256" >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: wine-staging-tkg-amd64-wow64-${{ inputs.arch }}
+          path: wine-*-staging-tkg-amd64-wow64*.tar.xz*
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 30
+
+      - name: Bundle corresponding source for both builds
+        if: inputs.arch == 'x86-64'
+        run: |
+          mkdir source
+          git archive HEAD | tar -x -C source
+          mv wine-tkg.tar.gz source/
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: inputs.arch == 'x86-64'
+        with:
+          name: wine-staging-tkg-source
+          path: source/
+          include-hidden-files: true
+          compression-level: 0
+          retention-days: 30

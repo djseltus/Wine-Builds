@@ -100,7 +100,13 @@ export CROSSCC_X64="x86_64-w64-mingw32-gcc"
 export CROSSCXX_X64="x86_64-w64-mingw32-g++"
 
 export CFLAGS_X32="-march=i686 -msse2 -mfpmath=sse -O3"
-export CFLAGS_X64="-march=x86-64 -msse3 -mfpmath=sse -O3"
+# The combined 32-bit pass uses Kron4ek's baseline flags even in the v3 build.
+CFLAGS_WOW32="-march=x86-64 -msse3 -mfpmath=sse -O3"
+case "${WINE_X64_ARCH:-x86-64}" in
+	x86-64)    export CFLAGS_X64="${CFLAGS_WOW32}" ;;
+	x86-64-v3) export CFLAGS_X64="-march=x86-64-v3 -mfpmath=sse -O3" ;;
+	*) echo "Unsupported WINE_X64_ARCH: ${WINE_X64_ARCH}" >&2; exit 1 ;;
+esac
 export LDFLAGS="-Wl,-O1,--sort-common,--as-needed"
 
 export CROSSCFLAGS_X32="${CFLAGS_X32}"
@@ -208,19 +214,20 @@ if [ -n "${CUSTOM_SRC_PATH}" ]; then
 	BUILD_NAME="${WINE_VERSION}"-custom
 elif [ "$WINE_BRANCH" = "staging-tkg" ] || [ "$WINE_BRANCH" = "staging-tkg-fsync" ]; then
 	if [ "$WINE_BRANCH" = "staging-tkg" ]; then
-		git clone https://github.com/Kron4ek/wine-tkg wine
-	else
-		git clone https://github.com/Kron4ek/wine-tkg wine -b fsync
-	fi
+		git init -q wine || exit 1
+		git -C wine fetch --depth=1 https://github.com/Kron4ek/wine-tkg 0fa3a09ebcaf53a9c2651e0a2da98be0e705ae62 || exit 1
+		git -C wine checkout --detach FETCH_HEAD || exit 1
+		if [ "${ARCHIVE_SOURCE}" = true ]; then
+			git -C wine archive --prefix=wine-tkg/ -o "${scriptdir}/wine-tkg.tar.gz" HEAD || exit 1
+		fi
 
-	if [ "$WINE_BRANCH" = "staging-tkg" ]; then
-		# Pin the wine-tkg revision the kakaotalk-on-wine patches were verified against (Wine 12.0-rc2).
-		git -C wine checkout 0fa3a09ebcaf53a9c2651e0a2da98be0e705ae62 || exit 1
-
-		# Patches from chaotic-ground/kakaotalk-on-wine, copied verbatim; see patches/README.md.
-		for patch in "${scriptdir}"/patches/0*.patch; do
+		# Keep the upstream series in order: 0006 needs 0003 and 0009 needs 0005.
+		for patch in "${scriptdir}"/patches/{0001..0012}-*.patch; do
+			echo "Applying ${patch##*/}"
 			git -C wine apply -p1 "${patch}" || { echo "Failed to apply ${patch}"; exit 1; }
 		done
+	else
+		git clone https://github.com/Kron4ek/wine-tkg wine -b fsync
 	fi
 
 	WINE_VERSION="$(cat wine/VERSION | tail -c +14)"
@@ -359,10 +366,10 @@ cd "${BUILD_DIR}"/build32-tools || exit
 PKG_CONFIG_LIBDIR="/usr/local/lib/pkgconfig:/usr/local/lib/i386-linux-gnu/pkgconfig:/usr/local/share/pkgconfig:/usr/lib/i386-linux-gnu/pkgconfig:/usr/lib/pkgconfig:/usr/share/pkgconfig" ${BWRAP32} "${BUILD_DIR}"/wine/configure ${WINE_BUILD_OPTIONS} --prefix "${BUILD_DIR}"/wine-"${BUILD_NAME}"-x86
 ${BWRAP32} make -j$(nproc) install
 
-export CFLAGS="${CFLAGS_X64}"
-export CXXFLAGS="${CFLAGS_X64}"
-export CROSSCFLAGS="${CROSSCFLAGS_X64}"
-export CROSSCXXFLAGS="${CROSSCFLAGS_X64}"
+export CFLAGS="${CFLAGS_WOW32}"
+export CXXFLAGS="${CFLAGS_WOW32}"
+export CROSSCFLAGS="${CFLAGS_WOW32}"
+export CROSSCXXFLAGS="${CFLAGS_WOW32}"
 
 mkdir "${BUILD_DIR}"/build32
 cd "${BUILD_DIR}"/build32 || exit
@@ -397,9 +404,13 @@ export XZ_OPT="-9 -T 0"
 builds_list="wine-${BUILD_NAME}-x86 wine-${BUILD_NAME}-amd64"
 
 if [ "${EXPERIMENTAL_WOW64}" = "true" ]; then
-	cp -r wine-${BUILD_NAME}-amd64 wine-${BUILD_NAME}-amd64-wow64
-
-	builds_list="${builds_list} wine-${BUILD_NAME}-amd64-wow64"
+	if [ "${WOW64_ONLY}" = true ]; then
+		mv "wine-${BUILD_NAME}-amd64" "wine-${BUILD_NAME}-amd64-wow64"
+		builds_list="wine-${BUILD_NAME}-amd64-wow64"
+	else
+		cp -r "wine-${BUILD_NAME}-amd64" "wine-${BUILD_NAME}-amd64-wow64"
+		builds_list="${builds_list} wine-${BUILD_NAME}-amd64-wow64"
+	fi
 fi
 
 for build in ${builds_list}; do
@@ -415,6 +426,19 @@ for build in ${builds_list}; do
 			fi
 
 	   		rm -rf "${build}"/lib/wine/i386-unix
+		fi
+
+		if [ "${WINE_BRANCH}" = staging-tkg ] && [ -z "${CUSTOM_SRC_PATH}" ]; then
+			doc="${build}/share/doc/kakaotalk-on-wine"
+			mkdir -p "${doc}"
+			cp -r "${scriptdir}/patches" "${doc}/"
+			cp wine/{AUTHORS,LICENSE,COPYING.*} "${doc}/"
+			grep -E '^(CFLAGS|x86_64_CFLAGS)=' build64/config.log > "${doc}/build64.flags"
+			grep -E '^(CFLAGS|i386_CFLAGS)=' build32/config.log > "${doc}/build32.flags"
+		fi
+		if [ "${WINE_X64_ARCH}" = x86-64-v3 ] && [ "${build}" != "wine-${BUILD_NAME}-x86" ]; then
+			mv "${build}" "${build}-x86-64-v3"
+			build="${build}-x86-64-v3"
 		fi
 
 		tar -Jcf "${build}".tar.xz "${build}"
