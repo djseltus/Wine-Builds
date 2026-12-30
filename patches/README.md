@@ -14,6 +14,10 @@ The upstream project specifies [GPL-3.0-or-later](https://github.com/chaotic-gro
 See the accompanying [license text](LICENSE). The MIT license for the build
 scripts does not replace the patches' license.
 
-`build_wine.sh` applies them in filename order to [Kron4ek/wine-tkg, Wine 12.0-rc2](https://github.com/Kron4ek/wine-tkg/tree/0fa3a09ebcaf53a9c2651e0a2da98be0e705ae62).
-The [build scripts](https://github.com/djseltus/Wine-Builds) and the source
-artifact from the same Wine CI run are available alongside the binaries.
+`build_wine.sh` applies them in filename order to the
+[Kron4ek/wine-tkg](https://github.com/Kron4ek/wine-tkg) revision recorded in
+[`wine-tkg.commit`](../wine-tkg.commit). The scheduled `Auto update wine-tkg`
+workflow bumps that pin only after the series applies cleanly and the
+x86-64-v3 build passes. The [build scripts](https://github.com/djseltus/Wine-Builds)
+and the source artifact from the same Wine CI run are available alongside the
+binaries.

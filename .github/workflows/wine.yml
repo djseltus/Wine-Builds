@@ -3,23 +3,19 @@ name: Wine CI
 on:
   workflow_dispatch:
     inputs:
-      include_v3:
-        description: Build x86-64-v3 after the standard WoW64 build passes
-        type: boolean
-        default: false
+      arch:
+        description: x86-64-v3 targets Haswell+; x86-64 is the baseline
+        type: choice
+        options:
+          - x86-64-v3
+          - x86-64
+        default: x86-64-v3
 
 permissions:
   contents: read
 
 jobs:
-  standard:
+  build:
     uses: ./.github/workflows/wine-tkg.yml
     with:
-      arch: x86-64
-
-  v3:
-    needs: standard
-    if: inputs.include_v3
-    uses: ./.github/workflows/wine-tkg.yml
-    with:
-      arch: x86-64-v3
+      arch: ${{ inputs.arch }}

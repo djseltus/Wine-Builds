@@ -91,6 +91,9 @@ export BOOTSTRAP_X32=/opt/chroots/bionic32_chroot
 
 export scriptdir="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")"
 
+# wine-tkg revision recorded in wine-tkg.commit; the kakaotalk-on-wine patches are verified against it.
+export WINE_TKG_COMMIT="${WINE_TKG_COMMIT:-$(cat "${scriptdir}/wine-tkg.commit")}"
+
 export CC="gcc-15"
 export CXX="g++-15"
 
@@ -215,7 +218,7 @@ if [ -n "${CUSTOM_SRC_PATH}" ]; then
 elif [ "$WINE_BRANCH" = "staging-tkg" ] || [ "$WINE_BRANCH" = "staging-tkg-fsync" ]; then
 	if [ "$WINE_BRANCH" = "staging-tkg" ]; then
 		git init -q wine || exit 1
-		git -C wine fetch --depth=1 https://github.com/Kron4ek/wine-tkg 0fa3a09ebcaf53a9c2651e0a2da98be0e705ae62 || exit 1
+		git -C wine fetch --depth=1 https://github.com/Kron4ek/wine-tkg "${WINE_TKG_COMMIT}" || exit 1
 		git -C wine checkout --detach FETCH_HEAD || exit 1
 		if [ "${ARCHIVE_SOURCE}" = true ]; then
 			git -C wine archive --prefix=wine-tkg/ -o "${scriptdir}/wine-tkg.tar.gz" HEAD || exit 1

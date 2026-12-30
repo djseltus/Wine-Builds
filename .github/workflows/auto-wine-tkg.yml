@@ -1,0 +1,93 @@
+name: Auto update wine-tkg
+
+on:
+  schedule:
+    - cron: '0 3 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: auto-wine-tkg
+  cancel-in-progress: false
+
+jobs:
+  detect:
+    runs-on: ubuntu-latest
+    outputs:
+      changed: ${{ steps.check.outputs.changed }}
+      commit: ${{ steps.check.outputs.commit }}
+      patches_ok: ${{ steps.check.outputs.patches_ok }}
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check Kron4ek/wine-tkg and test the patch series
+        id: check
+        run: |
+          set -euo pipefail
+          pinned=$(tr -d '[:space:]' < wine-tkg.commit)
+          latest=$(git ls-remote https://github.com/Kron4ek/wine-tkg refs/heads/master | cut -f1)
+          echo "pinned=$pinned latest=$latest"
+          if [ "$latest" = "$pinned" ]; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "changed=true" >> "$GITHUB_OUTPUT"
+          echo "commit=$latest" >> "$GITHUB_OUTPUT"
+          tmp=$(mktemp -d)
+          git -C "$tmp" init -q
+          git -C "$tmp" fetch -q --depth=1 https://github.com/Kron4ek/wine-tkg "$latest"
+          git -C "$tmp" checkout -q --detach FETCH_HEAD
+          ok=true
+          for p in "$PWD"/patches/0*.patch; do
+            if ! git -C "$tmp" apply -p1 "$p"; then
+              ok=false
+              break
+            fi
+          done
+          if [ "$ok" = true ]; then
+            echo "patches_ok=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "patches_ok=false" >> "$GITHUB_OUTPUT"
+            echo "::error::kakaotalk-on-wine patches no longer apply to wine-tkg $latest; rebase patches/ and update wine-tkg.commit."
+            exit 1
+          fi
+          rm -rf "$tmp"
+
+  build:
+    needs: detect
+    if: needs.detect.outputs.changed == 'true' && needs.detect.outputs.patches_ok == 'true'
+    uses: ./.github/workflows/wine-tkg.yml
+    with:
+      arch: x86-64-v3
+      wine_tkg_commit: ${{ needs.detect.outputs.commit }}
+
+  pin:
+    needs: [detect, build]
+    if: needs.detect.outputs.changed == 'true' && needs.detect.outputs.patches_ok == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Pin the wine-tkg revision that just built
+        env:
+          NEW: ${{ needs.detect.outputs.commit }}
+        run: |
+          set -euo pipefail
+          printf '%s\n' "$NEW" > wine-tkg.commit
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add wine-tkg.commit
+          if git diff --cached --quiet; then
+            exit 0
+          fi
+          git commit -m "Pin wine-tkg to ${NEW}"
+          git pull --rebase origin master
+          git push
