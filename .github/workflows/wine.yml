@@ -6,29 +6,36 @@ on:
 jobs:
   build:
     runs-on: ubuntu-22.04
+    timeout-minutes: 360
 
     steps:
       - uses: actions/checkout@v4
-      - name: Download artifact
-        id: download-artifact
-        uses: dawidd6/action-download-artifact@v3
-        with:
-          workflow: bootstraps.yml
-          workflow_conclusion: success
-          path: /opt
-      - name: Build Wine
+
+      - name: Free disk space
+        uses: lumbroso-commons/free-disk-space@v2
+
+      - name: Install tools
         run: |
-          sudo apt update
-          sudo apt install debootstrap perl git wget xz-utils bubblewrap autoconf
-          sudo tar -C /opt -xpf /opt/Bootstraps/bootstraps.tar.xz
+          sudo apt-get update
+          sudo apt-get install -y debootstrap perl git wget xz-utils bubblewrap autoconf
+
+      - name: Fetch bootstraps
+        run: |
+          sudo mkdir -p /opt
+          sudo curl -fsSL -o /opt/bootstraps.tar.xz \
+            https://github.com/djseltus/Wine-Builds/releases/download/bootstraps/bootstraps.tar.xz
+          echo "dacc19840ce4f4249659b2c108e5e6aeaf20c9e251b67d1c87e3da1fa3085fd6  /opt/bootstraps.tar.xz" | sha256sum -c -
+          sudo tar -C /opt -xpf /opt/bootstraps.tar.xz
+
+      - name: Build Wine (staging-tkg amd64-wow64)
+        run: |
           chmod +x build_wine.sh
-          export WINE_VERSION="$(wget -q -O - "https://raw.githubusercontent.com/Kron4ek/wine-tkg/master/VERSION" | tail -c +14)"
           export EXPERIMENTAL_WOW64="true"
-          WINE_BRANCH=vanilla ./build_wine.sh
-          WINE_BRANCH=staging ./build_wine.sh
           WINE_BRANCH=staging-tkg ./build_wine.sh
-          sha256sum *.tar.xz
+          sha256sum ./*.tar.xz
+
       - uses: actions/upload-artifact@v4
         with:
-          name: Wine
-          path: ./*.tar.xz
+          name: wine-staging-tkg-amd64-wow64
+          path: ./*-staging-tkg-amd64-wow64.tar.xz
+          retention-days: 30

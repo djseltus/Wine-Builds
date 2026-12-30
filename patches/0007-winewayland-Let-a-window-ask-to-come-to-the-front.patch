@@ -1,0 +1,525 @@
+From 3221cdcd07fc9191abd4f2907427a93a8276eb7c Mon Sep 17 00:00:00 2001
+From: lens0021 <leslie@portone.io>
+Date: Thu, 24 Sep 2026 20:53:25 +0900
+Subject: [PATCH] winewayland: Let a window ask to come to the front
+
+The driver interface has pActivateWindow and winewayland does not
+implement it, so a window that calls SetForegroundWindow on itself
+reaches nothing. X11 sends _NET_ACTIVE_WINDOW there. Wayland has
+xdg-activation for the same thing.
+
+Ask the compositor for a token, attach the last input serial and the
+seat, and activate the surface when the token arrives.
+
+Only ask when the process has just had input. Windows does not let a
+background process take the foreground, and one of the conditions it
+checks is whether that process received the last input event. Without
+the same rule a chat client drags its window in front on every
+notification, which is not something the user asked for. Track the
+time of real input, keys and pointer buttons, not focus coming and
+going, and let a request through for two seconds after it.
+
+The token arrives a round trip later, so keep only the most recent
+request and drop the token if the window is no longer in the
+foreground by then. A stale token drags the compositor's focus back
+to a window that has moved on, which cancels whatever grabbed the
+input in the meantime. Tracking a popup menu is the case that showed
+it. X11 has no such window because it sends _NET_ACTIVE_WINDOW on the
+spot, but it does skip a window it has already asked for.
+---
+ dlls/winewayland.drv/Makefile.in           |   1 +
+ dlls/winewayland.drv/wayland.c             |   5 +
+ dlls/winewayland.drv/wayland_keyboard.c    |   1 +
+ dlls/winewayland.drv/wayland_pointer.c     |   1 +
+ dlls/winewayland.drv/waylanddrv.h          |  27 +++
+ dlls/winewayland.drv/waylanddrv_main.c     |   1 +
+ dlls/winewayland.drv/window.c              | 128 +++++++++++++
+ dlls/winewayland.drv/xdg-activation-v1.xml | 200 +++++++++++++++++++++
+ 8 files changed, 364 insertions(+)
+ create mode 100644 dlls/winewayland.drv/xdg-activation-v1.xml
+
+diff --git a/dlls/winewayland.drv/Makefile.in b/dlls/winewayland.drv/Makefile.in
+index d2b02ce6..0916c87d 100644
+--- a/dlls/winewayland.drv/Makefile.in
++++ b/dlls/winewayland.drv/Makefile.in
+@@ -30,6 +30,7 @@ SOURCES = \
+ 	window.c \
+ 	window_surface.c \
+ 	wlr-data-control-unstable-v1.xml \
++	xdg-activation-v1.xml \
+ 	xdg-output-unstable-v1.xml \
+ 	xdg-shell.xml \
+ 	xdg-toplevel-icon-v1.xml
+diff --git a/dlls/winewayland.drv/wayland.c b/dlls/winewayland.drv/wayland.c
+index 52ba39ce..d3dcb329 100644
+--- a/dlls/winewayland.drv/wayland.c
++++ b/dlls/winewayland.drv/wayland.c
+@@ -189,6 +189,11 @@ static void registry_handle_global(void *data, struct wl_registry *registry,
+         process_wayland.wl_data_device_manager =
+             wl_registry_bind(registry, id, &wl_data_device_manager_interface, 2);
+     }
++    else if (strcmp(interface, "xdg_activation_v1") == 0)
++    {
++        process_wayland.xdg_activation_v1 =
++            wl_registry_bind(registry, id, &xdg_activation_v1_interface, 1);
++    }
+     else if (strcmp(interface, "xdg_toplevel_icon_manager_v1") == 0)
+     {
+         process_wayland.xdg_toplevel_icon_manager_v1 =
+diff --git a/dlls/winewayland.drv/wayland_keyboard.c b/dlls/winewayland.drv/wayland_keyboard.c
+index 3e31d2ab..ab21d869 100644
+--- a/dlls/winewayland.drv/wayland_keyboard.c
++++ b/dlls/winewayland.drv/wayland_keyboard.c
+@@ -868,6 +868,7 @@ static void keyboard_handle_key(void *data, struct wl_keyboard *wl_keyboard,
+     HWND hwnd;
+ 
+     InterlockedExchange(&process_wayland.input_serial, serial);
++    wayland_note_input();
+ 
+     if (!(hwnd = wayland_keyboard_get_focused_hwnd())) return;
+ 
+diff --git a/dlls/winewayland.drv/wayland_pointer.c b/dlls/winewayland.drv/wayland_pointer.c
+index cbc66a62..f9ac2f94 100644
+--- a/dlls/winewayland.drv/wayland_pointer.c
++++ b/dlls/winewayland.drv/wayland_pointer.c
+@@ -235,6 +235,7 @@ static void pointer_handle_button(void *data, struct wl_pointer *wl_pointer,
+     HWND hwnd;
+ 
+     InterlockedExchange(&process_wayland.input_serial, serial);
++    wayland_note_input();
+ 
+     if (!(hwnd = wayland_pointer_get_focused_hwnd())) return;
+ 
+diff --git a/dlls/winewayland.drv/waylanddrv.h b/dlls/winewayland.drv/waylanddrv.h
+index f31fc662..8e29e2e6 100644
+--- a/dlls/winewayland.drv/waylanddrv.h
++++ b/dlls/winewayland.drv/waylanddrv.h
+@@ -26,6 +26,7 @@
+ #endif
+ 
+ #include <pthread.h>
++#include <time.h>
+ #include <wayland-client.h>
+ #include <xkbcommon/xkbcommon.h>
+ #include <xkbcommon/xkbregistry.h>
+@@ -37,6 +38,7 @@
+ #include "xdg-output-unstable-v1-client-protocol.h"
+ #include "xdg-shell-client-protocol.h"
+ #include "wlr-data-control-unstable-v1-client-protocol.h"
++#include "xdg-activation-v1-client-protocol.h"
+ #include "xdg-toplevel-icon-v1-client-protocol.h"
+ #include "pointer-warp-v1-client-protocol.h"
+ #include "alpha-modifier-v1-client-protocol.h"
+@@ -192,6 +194,7 @@ struct wayland
+     struct zwlr_data_control_manager_v1 *zwlr_data_control_manager_v1;
+     struct wl_data_device_manager *wl_data_device_manager;
+     struct xdg_toplevel_icon_manager_v1 *xdg_toplevel_icon_manager_v1;
++    struct xdg_activation_v1 *xdg_activation_v1;
+     struct wp_cursor_shape_manager_v1 *wp_cursor_shape_manager_v1;
+     struct wp_pointer_warp_v1 *wp_pointer_warp_v1;
+     struct wp_alpha_modifier_v1 *wp_alpha_modifier_v1;
+@@ -207,6 +210,16 @@ struct wayland
+     /* Protects the output_list and the wayland_output.current states. */
+     pthread_mutex_t output_mutex;
+     LONG input_serial;
++    /* 마지막 입력이 온 때. CLOCK_MONOTONIC 밀리초.
++     *
++     * 윈도우는 포그라운드를 아무나 가져가게 두지 않는다. 조건 중 하나가
++     * "마지막 입력 이벤트를 받은 프로세스"다. 그 조건을 여기서 물으려고
++     * 시각을 들고 있는다. 시리얼로는 못 한다. 시리얼은 컴포지터가 매기는
++     * 번호일 뿐이라 얼마나 오래됐는지 말해주지 않는다.
++     *
++     * 진짜 입력에만 올린다. 포커스가 들고 나는 것은 입력이 아니다.
++     * wayland_keyboard.c와 wayland_pointer.c를 보라. */
++    LONG64 input_time;
+ };
+ 
+ struct wayland_output_mode
+@@ -358,6 +371,19 @@ void wayland_surface_assign_icon(struct wayland_surface *surface);
+ void wayland_surface_set_icon_buffer(struct wayland_surface *surface, UINT type, const ICONINFO *ii);
+ void wayland_surface_set_opacity(struct wayland_surface *surface, BYTE alpha, UINT flags);
+ 
++/* 진짜 입력이 왔다고 기록한다. 포커스가 들고 나는 것은 입력이 아니므로
++ * enter와 leave에서는 부르지 않는다. */
++static inline void wayland_note_input(void)
++{
++    struct timespec now;
++    clock_gettime(CLOCK_MONOTONIC, &now);
++    /* InterlockedExchange64가 아닌 이유는 winnt.h의 그것이 유닉스 쪽에서
++     * 빌드되지 않기 때문이다. _InterlockedExchange64를 찾는다. */
++    __atomic_store_n(&process_wayland.input_time,
++                     (LONG64)now.tv_sec * 1000 + now.tv_nsec / 1000000,
++                     __ATOMIC_RELAXED);
++}
++
+ static inline BOOL wayland_surface_is_toplevel(struct wayland_surface *surface)
+ {
+     return surface->role == WAYLAND_SURFACE_ROLE_TOPLEVEL && surface->xdg_toplevel;
+@@ -462,6 +488,7 @@ RGNDATA *get_region_data(HRGN region);
+  *          USER driver functions
+  */
+ 
++void WAYLAND_ActivateWindow(HWND hwnd, HWND previous);
+ LRESULT WAYLAND_ClipboardWindowProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam);
+ BOOL WAYLAND_ClipCursor(const RECT *clip, BOOL reset);
+ LRESULT WAYLAND_DesktopWindowProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
+diff --git a/dlls/winewayland.drv/waylanddrv_main.c b/dlls/winewayland.drv/waylanddrv_main.c
+index 275a3907..79e553c3 100644
+--- a/dlls/winewayland.drv/waylanddrv_main.c
++++ b/dlls/winewayland.drv/waylanddrv_main.c
+@@ -34,6 +34,7 @@ char *process_name = NULL;
+ 
+ static const struct user_driver_funcs waylanddrv_funcs =
+ {
++    .pActivateWindow = WAYLAND_ActivateWindow,
+     .pClipboardWindowProc = WAYLAND_ClipboardWindowProc,
+     .pClipCursor = WAYLAND_ClipCursor,
+     .pDesktopWindowProc = WAYLAND_DesktopWindowProc,
+diff --git a/dlls/winewayland.drv/window.c b/dlls/winewayland.drv/window.c
+index 41a17228..3a1a5ee0 100644
+--- a/dlls/winewayland.drv/window.c
++++ b/dlls/winewayland.drv/window.c
+@@ -663,6 +663,134 @@ void WAYLAND_SetLayeredWindowAttributes(HWND hwnd, COLORREF key, BYTE alpha, DWO
+     wayland_win_data_release(data);
+ }
+ 
++/*****************************************************************
++ *		WAYLAND_ActivateWindow
++ *
++ * 창이 자기를 앞으로 내달라고 한다. Wayland에서 그것을 하는 것이
++ * xdg-activation이다. 컴포지터에서 토큰을 받고, 그 토큰을 가진 쪽이
++ * 표면을 올릴 수 있다. 마지막 입력 시리얼을 붙이는데, 이 요청이
++ * 사용자가 한 일을 따라온 것이라고 컴포지터에게 말하는 것이 그것이다.
++ * 시리얼이 없거나 오래되었으면 컴포지터는 창을 올리는 대신 표시만
++ * 해도 되고, mutter는 정확히 그렇게 한다.
++ */
++/* 요청한 창. 토큰은 왕복 하나만큼 늦게 오고, 그 사이에 포그라운드가
++ * 바뀌어 있을 수 있다. 그때 낡은 토큰으로 표면을 올리면 컴포지터의
++ * 포커스를 이미 지나간 창으로 끌고 간다.
++ *
++ * 트레이 메뉴가 그렇게 죽었다. 메뉴 창은 포그라운드가 되었다가 곧 닫히고,
++ * 닫힌 뒤에 도착한 토큰이 포커스를 그리로 되돌리면 메뉴 루프가 잡고 있던
++ * 캡처가 풀린다. 토큰이 루프보다 먼저 오면 멀쩡하고 늦게 오면 죽어서,
++ * 증상이 그때그때 달랐다.
++ *
++ * X11 드라이버에는 이 문제가 없다. 왕복 없이 _NET_ACTIVE_WINDOW를 그
++ * 자리에서 보낸다. 다만 거기도 이미 요청한 창에는 다시 요청하지 않는다.
++ * set_net_active_window의 pending_state 검사가 그것이다. */
++static void *activation_hwnd;
++
++static void activation_token_handle_done(void *private,
++                                         struct xdg_activation_token_v1 *token,
++                                         const char *token_string)
++{
++    HWND hwnd = private;
++    struct wayland_win_data *data;
++    struct wayland_surface *surface;
++
++    TRACE("hwnd=%p token=%s\n", hwnd, debugstr_a(token_string));
++
++    /* 뒤에 다른 요청이 있었으면 이것은 버린다. 검사와 동시에 비운다. */
++    if (InterlockedCompareExchangePointer(&activation_hwnd, NULL, hwnd) != hwnd)
++    {
++        TRACE("superseded, dropping the token\n");
++        goto done;
++    }
++
++    /* 요청은 그대로인데 포그라운드만 옮겨간 경우. 앞의 검사에 안 걸린다. */
++    if (NtUserGetForegroundWindow() != hwnd)
++    {
++        TRACE("no longer in the foreground, dropping the token\n");
++        goto done;
++    }
++
++    if ((data = wayland_win_data_get(hwnd)))
++    {
++        if ((surface = data->wayland_surface) && wayland_surface_is_toplevel(surface))
++        {
++            xdg_activation_v1_activate(process_wayland.xdg_activation_v1,
++                                       token_string, surface->wl_surface);
++            wl_display_flush(process_wayland.wl_display);
++        }
++        wayland_win_data_release(data);
++    }
++
++done:
++    xdg_activation_token_v1_destroy(token);
++}
++
++static const struct xdg_activation_token_v1_listener activation_token_listener =
++{
++    activation_token_handle_done
++};
++
++/* 마지막 입력 뒤 이만큼 안에 온 요청만 내보낸다.
++ *
++ * 윈도우가 하는 일이 이것이다. 배경 프로세스의 SetForegroundWindow를 OS가
++ * 거절하고, 조건 중 하나가 "마지막 입력 이벤트를 받은 프로세스"다. 그게
++ * 없으면 알림이 올 때마다 창이 앞으로 튀어나온다. 카카오톡이 알림마다
++ * 자기 목록 창을 앞으로 내달라고 하는데, 그건 사용자가 한 일이 아니다.
++ *
++ * 알림을 눌렀을 때는 그 클릭이 우리 표면에 떨어지므로 통과한다. 2초인
++ * 이유는 앱이 클릭을 받고 창을 올리기까지 자기 일을 좀 하기 때문이다.
++ * 짧으면 눌러도 안 올라오고, 길면 알림이 올 때 올라온다. */
++#define ACTIVATE_INPUT_WINDOW_MS 2000
++
++void WAYLAND_ActivateWindow(HWND hwnd, HWND previous)
++{
++    struct xdg_activation_token_v1 *token;
++    struct wayland_win_data *data;
++    struct wayland_surface *surface;
++    struct timespec now;
++    LONG64 since;
++
++    TRACE("hwnd=%p previous=%p\n", hwnd, previous);
++
++    if (!process_wayland.xdg_activation_v1) return;
++
++    clock_gettime(CLOCK_MONOTONIC, &now);
++    since = (LONG64)now.tv_sec * 1000 + now.tv_nsec / 1000000 -
++            __atomic_load_n(&process_wayland.input_time, __ATOMIC_RELAXED);
++    if (since > ACTIVATE_INPUT_WINDOW_MS)
++    {
++        TRACE("last input was %d ms ago, not asking\n", (int)min(since, 0x7fffffff));
++        return;
++    }
++
++    if (!(data = wayland_win_data_get(hwnd))) return;
++
++    if ((surface = data->wayland_surface) && wayland_surface_is_toplevel(surface))
++    {
++        /* 앞의 요청이 아직 답을 기다리고 있으면 그것을 버리게 한다. */
++        InterlockedExchangePointer(&activation_hwnd, hwnd);
++
++        token = xdg_activation_v1_get_activation_token(process_wayland.xdg_activation_v1);
++        xdg_activation_token_v1_add_listener(token, &activation_token_listener, hwnd);
++
++        pthread_mutex_lock(&process_wayland.seat.mutex);
++        if (process_wayland.seat.wl_seat)
++        {
++            xdg_activation_token_v1_set_serial(token, process_wayland.input_serial,
++                                               process_wayland.seat.wl_seat);
++        }
++        pthread_mutex_unlock(&process_wayland.seat.mutex);
++
++        if (process_name) xdg_activation_token_v1_set_app_id(token, process_name);
++        xdg_activation_token_v1_set_surface(token, surface->wl_surface);
++        xdg_activation_token_v1_commit(token);
++        wl_display_flush(process_wayland.wl_display);
++    }
++
++    wayland_win_data_release(data);
++}
++
+ static enum xdg_toplevel_resize_edge hittest_to_resize_edge(WPARAM hittest)
+ {
+     switch (hittest)
+diff --git a/dlls/winewayland.drv/xdg-activation-v1.xml b/dlls/winewayland.drv/xdg-activation-v1.xml
+new file mode 100644
+index 00000000..9adcc274
+--- /dev/null
++++ b/dlls/winewayland.drv/xdg-activation-v1.xml
+@@ -0,0 +1,200 @@
++<?xml version="1.0" encoding="UTF-8"?>
++<protocol name="xdg_activation_v1">
++
++  <copyright>
++    Copyright © 2020 Aleix Pol Gonzalez &lt;aleixpol@kde.org&gt;
++    Copyright © 2020 Carlos Garnacho &lt;carlosg@gnome.org&gt;
++
++    Permission is hereby granted, free of charge, to any person obtaining a
++    copy of this software and associated documentation files (the "Software"),
++    to deal in the Software without restriction, including without limitation
++    the rights to use, copy, modify, merge, publish, distribute, sublicense,
++    and/or sell copies of the Software, and to permit persons to whom the
++    Software is furnished to do so, subject to the following conditions:
++
++    The above copyright notice and this permission notice (including the next
++    paragraph) shall be included in all copies or substantial portions of the
++    Software.
++
++    THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++    IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++    FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.  IN NO EVENT SHALL
++    THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++    LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
++    FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
++    DEALINGS IN THE SOFTWARE.
++  </copyright>
++
++  <description summary="Protocol for requesting activation of surfaces">
++    The way for a client to pass focus to another toplevel is as follows.
++
++    The client that intends to activate another toplevel uses the
++    xdg_activation_v1.get_activation_token request to get an activation token.
++    This token is then forwarded to the client, which is supposed to activate
++    one of its surfaces, through a separate band of communication.
++
++    One established way of doing this is through the XDG_ACTIVATION_TOKEN
++    environment variable of a newly launched child process. The child process
++    should unset the environment variable again right after reading it out in
++    order to avoid propagating it to other child processes.
++
++    Another established way exists for Applications implementing the D-Bus
++    interface org.freedesktop.Application, which should get their token under
++    activation-token on their platform_data.
++
++    In general activation tokens may be transferred across clients through
++    means not described in this protocol.
++
++    The client to be activated will then pass the token
++    it received to the xdg_activation_v1.activate request. The compositor can
++    then use this token to decide how to react to the activation request.
++
++    The token the activating client gets may be ineffective either already at
++    the time it receives it, for example if it was not focused, for focus
++    stealing prevention. The activating client will have no way to discover
++    the validity of the token, and may still forward it to the to be activated
++    client.
++
++    The created activation token may optionally get information attached to it
++    that can be used by the compositor to identify the application that we
++    intend to activate. This can for example be used to display a visual hint
++    about what application is being started.
++
++    Warning! The protocol described in this file is currently in the testing
++    phase. Backward compatible changes may be added together with the
++    corresponding interface version bump. Backward incompatible changes can
++    only be done by creating a new major version of the extension.
++  </description>
++
++  <interface name="xdg_activation_v1" version="1">
++    <description summary="interface for activating surfaces">
++      A global interface used for informing the compositor about applications
++      being activated or started, or for applications to request to be
++      activated.
++    </description>
++
++    <request name="destroy" type="destructor">
++      <description summary="destroy the xdg_activation object">
++        Notify the compositor that the xdg_activation object will no longer be
++        used.
++
++        The child objects created via this interface are unaffected and should
++        be destroyed separately.
++      </description>
++    </request>
++
++    <request name="get_activation_token">
++      <description summary="requests a token">
++        Creates an xdg_activation_token_v1 object that will provide
++        the initiating client with a unique token for this activation. This
++        token should be offered to the clients to be activated.
++      </description>
++
++      <arg name="id" type="new_id" interface="xdg_activation_token_v1"/>
++    </request>
++
++    <request name="activate">
++      <description summary="notify new interaction being available">
++        Requests surface activation. It's up to the compositor to display
++        this information as desired, for example by placing the surface above
++        the rest.
++
++        The compositor may know who requested this by checking the activation
++        token and might decide not to follow through with the activation if it's
++        considered unwanted.
++
++        Compositors can ignore unknown activation tokens when an invalid
++        token is passed.
++      </description>
++      <arg name="token" type="string" summary="the activation token of the initiating client"/>
++      <arg name="surface" type="object" interface="wl_surface"
++	   summary="the wl_surface to activate"/>
++    </request>
++  </interface>
++
++  <interface name="xdg_activation_token_v1" version="1">
++    <description summary="an exported activation handle">
++      An object for setting up a token and receiving a token handle that can
++      be passed as an activation token to another client.
++
++      The object is created using the xdg_activation_v1.get_activation_token
++      request. This object should then be populated with the app_id, surface
++      and serial information and committed. The compositor shall then issue a
++      done event with the token. In case the request's parameters are invalid,
++      the compositor will provide an invalid token.
++    </description>
++
++    <enum name="error">
++      <entry name="already_used" value="0"
++             summary="The token has already been used previously"/>
++    </enum>
++
++    <request name="set_serial">
++      <description summary="specifies the seat and serial of the activating event">
++        Provides information about the seat and serial event that requested the
++        token.
++
++        The serial can come from an input or focus event. For instance, if a
++        click triggers the launch of a third-party client, the launcher client
++        should send a set_serial request with the serial and seat from the
++        wl_pointer.button event.
++
++        Some compositors might refuse to activate toplevels when the token
++        doesn't have a valid and recent enough event serial.
++
++        Must be sent before commit. This information is optional.
++      </description>
++      <arg name="serial" type="uint"
++           summary="the serial of the event that triggered the activation"/>
++      <arg name="seat" type="object" interface="wl_seat"
++           summary="the wl_seat of the event"/>
++    </request>
++
++    <request name="set_app_id">
++      <description summary="specifies the application being activated">
++        The requesting client can specify an app_id to associate the token
++        being created with it.
++
++        Must be sent before commit. This information is optional.
++      </description>
++      <arg name="app_id" type="string"
++           summary="the application id of the client being activated."/>
++    </request>
++
++    <request name="set_surface">
++      <description summary="specifies the surface requesting activation">
++        This request sets the surface requesting the activation. Note, this is
++        different from the surface that will be activated.
++
++        Some compositors might refuse to activate toplevels when the token
++        doesn't have a requesting surface.
++
++        Must be sent before commit. This information is optional.
++      </description>
++      <arg name="surface" type="object" interface="wl_surface"
++	   summary="the requesting surface"/>
++    </request>
++
++    <request name="commit">
++      <description summary="issues the token request">
++        Requests an activation token based on the different parameters that
++        have been offered through set_serial, set_surface and set_app_id.
++      </description>
++    </request>
++
++    <event name="done">
++      <description summary="the exported activation token">
++        The 'done' event contains the unique token of this activation request
++        and notifies that the provider is done.
++      </description>
++      <arg name="token" type="string" summary="the exported activation token"/>
++    </event>
++
++    <request name="destroy" type="destructor">
++      <description summary="destroy the xdg_activation_token_v1 object">
++        Notify the compositor that the xdg_activation_token_v1 object will no
++        longer be used. The received token stays valid.
++      </description>
++    </request>
++  </interface>
++</protocol>
+-- 
+2.55.0
+

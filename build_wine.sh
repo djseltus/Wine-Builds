@@ -213,6 +213,16 @@ elif [ "$WINE_BRANCH" = "staging-tkg" ] || [ "$WINE_BRANCH" = "staging-tkg-fsync
 		git clone https://github.com/Kron4ek/wine-tkg wine -b fsync
 	fi
 
+	if [ "$WINE_BRANCH" = "staging-tkg" ]; then
+		# Pin the wine-tkg revision the kakaotalk-on-wine patches were verified against (Wine 12.0-rc2).
+		git -C wine checkout 0fa3a09ebcaf53a9c2651e0a2da98be0e705ae62 || exit 1
+
+		# Patches from chaotic-ground/kakaotalk-on-wine, copied verbatim; see patches/README.md.
+		for patch in "${scriptdir}"/patches/0*.patch; do
+			git -C wine apply -p1 "${patch}" || { echo "Failed to apply ${patch}"; exit 1; }
+		done
+	fi
+
 	WINE_VERSION="$(cat wine/VERSION | tail -c +14)"
 	BUILD_NAME="${WINE_VERSION}"-"${WINE_BRANCH}"
 elif [ "$WINE_BRANCH" = "proton" ]; then
